@@ -115,6 +115,9 @@ export const TerminalPane = memo(function TerminalPane({
   const [SCPFiles, setSCPFiles] = useState<string[]>([]);
   const [SCPRemoteDir, setSCPRemoteDir] = useState("");
   const [SCPTransfers, setSCPTransfers] = useState<TransferMap>({});
+  // This pane's own connection. `pane.sshSessionId` can't tell: App only tracks the
+  // main half of a split tab.
+  const [sessionOpen, setSessionOpen] = useState(!!pane.sshSessionId);
   const [filesOpen, setFilesOpen] = useState(false);
   const [currentCwd, setCurrentCwd] = useState("~");
   const currentCwdRef = useRef("~");
@@ -998,6 +1001,7 @@ export const TerminalPane = memo(function TerminalPane({
           reconnectCountRef.current = 0; // reset on successful connect
           diagRanRef.current = false;
           onConnected(pane.tabId, sshId);
+          setSessionOpen(true);
           // Tell the backend how much output xterm has processed, so it stops
           // reading from SSH when the terminal can't keep up. Reported in steps:
           // normal interactive use sends almost no acks.
@@ -1054,6 +1058,7 @@ export const TerminalPane = memo(function TerminalPane({
               }
               term.write("\r\n\x1b[90m[disconnected]\x1b[0m\r\n");
               onDisconnected(pane.tabId);
+              setSessionOpen(false);
 
               // Auth failed → clear bad creds and ask again immediately.
               if (authFailedRef.current) {
@@ -1117,6 +1122,7 @@ export const TerminalPane = memo(function TerminalPane({
           term.write(`\r\nlogin as: `);
           promptRef.current = { stage: "user", user: "", pass: "" };
           onDisconnected(pane.tabId);
+          setSessionOpen(false);
         });
     },
     [pane, password, onConnected, onDisconnected],
@@ -1134,6 +1140,7 @@ export const TerminalPane = memo(function TerminalPane({
         __disconnect?: () => void;
         __fit?: () => void;
         __openFiles?: () => void;
+        __runCommand?: (command: string) => void;
       };
       el.__connect = connect;
       // __reconnect: stop any active session, reset terminal, show fresh
@@ -1156,6 +1163,7 @@ export const TerminalPane = memo(function TerminalPane({
         reconnectCountRef.current = 0;
         setConnecting(false);
         onDisconnected(pane.tabId);
+        setSessionOpen(false);
         promptRef.current = null;
         term.reset();
         const lc = lastTypedCredsRef.current;
@@ -1188,9 +1196,18 @@ export const TerminalPane = memo(function TerminalPane({
           sshIdRef.current = null;
         }
         onDisconnected(pane.tabId);
+        setSessionOpen(false);
       };
       el.__openFiles = () => {
         if (sshIdRef.current) setFilesOpen(true);
+      };
+      el.__runCommand = (command) => {
+        const sid = sshIdRef.current;
+        if (!sid) return;
+        invokeSafe("send_ssh_input", { sessionId: sid, input: command }).catch(
+          () => {},
+        );
+        termRef.current?.focus();
       };
     }
   }, [connect, onDisconnected, pane.tabId]);
@@ -1426,7 +1443,7 @@ export const TerminalPane = memo(function TerminalPane({
       )}
 
       {/* Remote file browser (SCP download) */}
-      {filesOpen && pane.sshSessionId && (
+      {filesOpen && sessionOpen && (
         <Suspense fallback={null}>
         <RemoteFileBrowser
           host={pane.sessionEntry.host}

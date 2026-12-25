@@ -275,6 +275,7 @@ function App() {
       }
       delete paneRefCallbacks.current[tabId];
       delete paneRefCallbacks.current[`split-${tabId}`];
+      delete splitHalfFocusedRef.current[tabId];
     },
     [openView, setActiveView],
   );
@@ -321,12 +322,29 @@ function App() {
       (el as HTMLDivElement & { __disconnect?: () => void }).__disconnect?.();
   }, []);
 
-  const openFilesForActiveTab = useCallback(() => {
+  // Which half of a split tab was used last: the bar below the terminals (quick
+  // commands, Files) acts on that pane.
+  const splitHalfFocusedRef = useRef<Record<string, boolean>>({});
+  const getFocusedPane = useCallback(() => {
     const av = activeViewRef.current;
-    if (!av) return;
-    const el = paneRefs.current[av];
-    if (el) (el as HTMLDivElement & { __openFiles?: () => void }).__openFiles?.();
+    if (!av) return null;
+    const useSplit = splitTabsRef.current[av] && splitHalfFocusedRef.current[av];
+    return (paneRefs.current[useSplit ? `split-${av}` : av] ?? null) as
+      | (HTMLDivElement & {
+          __openFiles?: () => void;
+          __runCommand?: (command: string) => void;
+        })
+      | null;
   }, []);
+  const openFilesInFocusedPane = useCallback(() => {
+    getFocusedPane()?.__openFiles?.();
+  }, [getFocusedPane]);
+  const runCommandInFocusedPane = useCallback(
+    (command: string) => {
+      getFocusedPane()?.__runCommand?.(command);
+    },
+    [getFocusedPane],
+  );
 
   const detachTab = useCallback((tabId: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
@@ -657,6 +675,9 @@ function App() {
                 {tabs.map((tab) => (
                   <div
                     key={tab.tabId}
+                    onFocus={() => {
+                      splitHalfFocusedRef.current[tab.tabId] = false;
+                    }}
                     style={{
                       display: activeView === tab.tabId ? "flex" : "none",
                       flex: "1 1 0",
@@ -701,6 +722,9 @@ function App() {
                   return (
                     <div
                       key={`split-${tab.tabId}`}
+                      onFocus={() => {
+                        splitHalfFocusedRef.current[tab.tabId] = true;
+                      }}
                       style={{
                         display: isActiveTab ? "flex" : "none",
                         flex: "1 1 0",
@@ -733,8 +757,8 @@ function App() {
               <ScriptsBar
                 scripts={scripts}
                 activeTab={activeTab}
-                paneRefs={paneRefs}
-                onOpenFiles={openFilesForActiveTab}
+                onRunCommand={runCommandInFocusedPane}
+                onOpenFiles={openFilesInFocusedPane}
               />
             )}
           </div>
