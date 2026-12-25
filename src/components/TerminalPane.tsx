@@ -23,6 +23,7 @@ import {
 import { Terminal } from "xterm";
 import { FitAddon } from "xterm-addon-fit";
 import { WebglAddon } from "xterm-addon-webgl";
+import { dropWebgl, touchWebgl, type WebglOwner } from "../lib/webglBudget";
 import "xterm/css/xterm.css";
 import { showToast } from "../lib/toast";
 import { TERMINAL_THEME } from "../themes";
@@ -56,6 +57,11 @@ const RemoteFileBrowser = lazy(() =>
   import("./RemoteFileBrowser").then((m) => ({ default: m.RemoteFileBrowser })),
 );
 
+/** Frees GPU memory now; otherwise the context lives until garbage collection. */
+function freeGlContext(gl: WebGL2RenderingContext | undefined) {
+  gl?.getExtension("WEBGL_lose_context")?.loseContext();
+}
+
 // Bytes of output between acks. Must stay below LOW_WATER in output_flow.rs.
 const ACK_STEP = 128 * 1024;
 
@@ -84,8 +90,12 @@ export const TerminalPane = memo(function TerminalPane({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
-  // Set to true when WebGL context is lost so we can attempt recovery on next visible
-  const webglLostRef = useRef(false);
+  // WebGL could not be created; stay on the DOM renderer instead of retrying.
+  const webglFailedRef = useRef(false);
+  const [webglOwner] = useState<WebglOwner>(() => ({
+    isVisible: () => visibleRef.current,
+    release: releaseWebgl,
+  }));
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const sshIdRef = useRef<string | null>(pane.sshSessionId);
   const visibleRef = useRef(visible);
@@ -534,35 +544,8 @@ export const TerminalPane = memo(function TerminalPane({
     });
     term.open(containerRef.current);
 
-    // GPU-accelerated rendering via WebGL, fall back to canvas
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        warnLog(
-          "WebGL context LOST - will attempt recovery on next tab switch",
-        );
-        webglRef.current = null;
-        webglLostRef.current = true;
-        showToast("Terminal GPU context lost", {
-          variant: "warning",
-          detail:
-            "Falling back to canvas renderer; will retry on next tab switch.",
-        });
-      });
-      term.loadAddon(webgl);
-      webglRef.current = webgl;
-      webglLostRef.current = false;
-      debugLog("WebGL renderer active");
-    } catch (e) {
-      // WebGL not available — canvas renderer is used automatically
-      warnLog("WebGL unavailable, using canvas", e);
-      webglRef.current = null;
-      showToast("WebGL renderer unavailable", {
-        variant: "info",
-        detail:
-          "Using canvas renderer. Performance may be reduced on large scrollback.",
-      });
-    }
+    // GPU-accelerated rendering. A pane mounted hidden gets it when first shown.
+    if (visibleRef.current) enableWebgl(term);
 
     setTimeout(() => {
       try {
@@ -854,6 +837,8 @@ export const TerminalPane = memo(function TerminalPane({
       termRef.current = null;
       fitRef.current = null;
       webglRef.current = null;
+      dropWebgl(webglOwner);
+      const gl = webglToDispose?._renderer?._gl;
       // WebGL addon dispose enqueues a resize task via RenderService's own
       // IdleTaskQueue. That task fires async (requestIdleCallback) after the
       // renderer is already null, crashing with "cannot read handleResize of
@@ -876,6 +861,7 @@ export const TerminalPane = memo(function TerminalPane({
         try {
           webglToDispose.dispose();
         } catch (_) {}
+        freeGlContext(gl);
         // Silence again after dispose in case it registered new tasks.
         try {
           const core = (term as any)._core;
@@ -911,28 +897,14 @@ export const TerminalPane = memo(function TerminalPane({
       const showPane = () => {
         const term = termRef.current;
         debugLog(
-          `became visible - webglLost=${webglLostRef.current} pendingFont=${pendingFontUpdateRef.current} hasTerm=${!!term}`,
+          `became visible - webgl=${!!webglRef.current} pendingFont=${pendingFontUpdateRef.current} hasTerm=${!!term}`,
         );
         try {
-          // Recover WebGL context if it was lost while the tab was hidden
-          if (webglLostRef.current && term && containerRef.current) {
-            debugLog("attempting WebGL context recovery");
-            try {
-              const webgl = new WebglAddon();
-              webgl.onContextLoss(() => {
-                warnLog("WebGL context LOST (recovery addon)");
-                webglRef.current = null;
-                webglLostRef.current = true;
-              });
-              term.loadAddon(webgl);
-              webglRef.current = webgl;
-              webglLostRef.current = false;
-              debugLog("WebGL context recovered");
-            } catch (e) {
-              warnLog("WebGL recovery failed, staying on canvas", e);
-              webglLostRef.current = false;
-            }
-          }
+          // WebGL may have been given up while hidden (budget) or lost.
+          let rendererChanged = false;
+          if (term && webglRef.current) touchWebgl(webglOwner);
+          else if (term && !webglFailedRef.current)
+            rendererChanged = enableWebgl(term);
 
           // Apply any deferred font update first so fit() uses the correct metrics
           if (pendingFontUpdateRef.current) {
@@ -944,7 +916,7 @@ export const TerminalPane = memo(function TerminalPane({
             // container is the size we last fitted to on show.
             const el = containerRef.current;
             const size = el ? `${el.clientWidth}x${el.clientHeight}` : "";
-            if (size !== lastShownSizeRef.current) {
+            if (rendererChanged || size !== lastShownSizeRef.current) {
               fitRef.current?.fit();
               lastShownSizeRef.current = size;
             }
@@ -1270,6 +1242,53 @@ export const TerminalPane = memo(function TerminalPane({
     applyFontRefresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fontSize, fontFamily]);
+
+  /** Switches the terminal to the WebGL renderer. Returns false if unavailable. */
+  function enableWebgl(term: Terminal): boolean {
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        warnLog("WebGL context LOST - will retry when the tab is next shown");
+        releaseWebgl();
+        showToast("Terminal GPU context lost", {
+          variant: "warning",
+          detail:
+            "Falling back to the slower renderer; will retry on next tab switch.",
+        });
+      });
+      term.loadAddon(webgl);
+      webglRef.current = webgl;
+      touchWebgl(webglOwner);
+      debugLog("WebGL renderer active");
+      return true;
+    } catch (e) {
+      warnLog("WebGL unavailable, using the DOM renderer", e);
+      webglRef.current = null;
+      webglFailedRef.current = true;
+      showToast("WebGL renderer unavailable", {
+        variant: "info",
+        detail:
+          "Using a slower renderer. Performance may be reduced on large scrollback.",
+      });
+      return false;
+    }
+  }
+
+  /** Disposes the WebGL renderer; xterm goes back to its DOM renderer. */
+  function releaseWebgl() {
+    dropWebgl(webglOwner);
+    const webgl = webglRef.current;
+    if (!webgl) return;
+    webglRef.current = null;
+    const gl = (webgl as any)._renderer?._gl;
+    try {
+      webgl.dispose();
+    } catch (err) {
+      warnLog("WebGL dispose ERROR", err);
+    }
+    freeGlContext(gl);
+    debugLog("WebGL renderer released");
+  }
 
   function applyFontRefresh() {
     const term = termRef.current;
