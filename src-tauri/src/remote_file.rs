@@ -38,6 +38,17 @@ fn open_sftp(
     pass: &str,
     key_path: Option<&str>,
 ) -> Result<(Session, Sftp), String> {
+    open_sftp_with_timeout(host, port, user, pass, key_path, 15_000)
+}
+
+pub(crate) fn open_sftp_with_timeout(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    key_path: Option<&str>,
+    timeout_ms: u32,
+) -> Result<(Session, Sftp), String> {
     let addr = format!("{}:{}", host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
@@ -45,7 +56,7 @@ fn open_sftp(
         .ok_or("Could not resolve host")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| e.to_string())?;
     let mut sess = Session::new().map_err(|e| e.to_string())?;
-    sess.set_timeout(15_000);
+    sess.set_timeout(timeout_ms);
     sess.set_tcp_stream(tcp);
     widen_algo_prefs(&sess);
     sess.handshake().map_err(|e| e.to_string())?;
@@ -173,13 +184,15 @@ mod tests {
         let port: u16 = env("ATLAS_TEST_PORT").parse().unwrap();
         let user = env("ATLAS_TEST_USER");
         let pass = env("ATLAS_TEST_PASS");
-        let dir = format!("/config/atlas-test-{}", std::process::id());
+        let base = std::env::var("ATLAS_TEST_DIR").unwrap_or_else(|_| "/config".into());
+        let key = std::env::var("ATLAS_TEST_KEY").ok();
+        let dir = format!("{base}/atlas-test-{}", std::process::id());
 
         let diag = crate::ssh_diag::diagnose_ssh(host.clone(), port).unwrap();
         assert!(diag.banner.starts_with("SSH-2.0"), "banner: {}", diag.banner);
         assert!(diag.problem.is_none(), "diagnosis: {:?}", diag.problem);
 
-        let (_sess, sftp) = open_sftp(&host, port, &user, &pass, None).unwrap();
+        let (_sess, sftp) = open_sftp(&host, port, &user, &pass, key.as_deref()).unwrap();
         sftp.mkdir(Path::new(&dir), 0o755).unwrap();
         let file = format!("{dir}/notes.txt");
 
@@ -224,7 +237,7 @@ merhaba dünya ✓
         assert!(read_file(&sftp, &format!("{dir}/missing")).is_err());
 
         // Writing into a non-existent directory fails cleanly.
-        assert!(write_file(&sftp, "/config/no-such-dir/x.txt", "x").is_err());
+        assert!(write_file(&sftp, &format!("{base}/no-such-dir/x.txt"), "x").is_err());
 
         for f in ["notes.txt", "blob.bin", "big.txt"] {
             sftp.unlink(Path::new(&format!("{dir}/{f}"))).unwrap();
@@ -239,8 +252,10 @@ merhaba dünya ✓
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
         let (host, user, pass) = (env("ATLAS_TEST_HOST"), env("ATLAS_TEST_USER"), env("ATLAS_TEST_PASS"));
         let port: u16 = env("ATLAS_TEST_PORT").parse().unwrap();
-        let dir = format!("/config/atlas-list-{}", std::process::id());
-        let (_sess, sftp) = open_sftp(&host, port, &user, &pass, None).unwrap();
+        let base = std::env::var("ATLAS_TEST_DIR").unwrap_or_else(|_| "/config".into());
+        let key = std::env::var("ATLAS_TEST_KEY").ok();
+        let dir = format!("{base}/atlas-list-{}", std::process::id());
+        let (_sess, sftp) = open_sftp(&host, port, &user, &pass, key.as_deref()).unwrap();
         sftp.mkdir(Path::new(&dir), 0o755).unwrap();
         sftp.mkdir(Path::new(&format!("{dir}/Zeta")), 0o755).unwrap();
         sftp.mkdir(Path::new(&format!("{dir}/alpha")), 0o755).unwrap();
@@ -248,7 +263,7 @@ merhaba dünya ✓
             sftp.create(Path::new(&format!("{dir}/{f}"))).unwrap().write_all(b"x").unwrap();
         }
 
-        let listing = crate::list_remote_dir(host, port, user, pass, None, Some(dir.clone())).unwrap();
+        let listing = crate::list_remote_dir(host, port, user, pass, key, Some(dir.clone())).unwrap();
         assert_eq!(listing.path, dir);
         let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "Zeta", "A.txt", "b.txt"]);
