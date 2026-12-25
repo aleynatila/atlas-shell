@@ -1,4 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
 import { ChevronUp, FolderOpen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Script, TabPane } from "../types";
@@ -6,11 +5,11 @@ import type { Script, TabPane } from "../types";
 interface ScriptsBarProps {
   scripts: Script[];
   activeTab: TabPane;
-  paneRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
+  onRunCommand: (command: string) => void;
   onOpenFiles?: () => void;
 }
 
-export function ScriptsBar({ scripts, activeTab, paneRefs, onOpenFiles }: ScriptsBarProps) {
+export function ScriptsBar({ scripts, activeTab, onRunCommand, onOpenFiles }: ScriptsBarProps) {
   const sessionGroup = activeTab.sessionEntry.group ?? null;
   const allGroups = [
     ...new Set(scripts.filter((s) => s.group).map((s) => s.group as string)),
@@ -38,15 +37,7 @@ export function ScriptsBar({ scripts, activeTab, paneRefs, onOpenFiles }: Script
   }, [dropdownOpen]);
 
   const runScript = (sc: Script) => {
-    if (!activeTab.sshSessionId) return;
-    invoke("send_ssh_input", {
-      sessionId: activeTab.sshSessionId,
-      input: sc.content.endsWith("\n") ? sc.content : sc.content + "\n",
-    }).catch(() => {});
-    setTimeout(() => {
-      (paneRefs.current[activeTab.tabId] as HTMLDivElement & { __term?: { focus: () => void } })
-        ?.__term?.focus?.();
-    }, 50);
+    onRunCommand(sc.content.endsWith("\n") ? sc.content : sc.content + "\n");
   };
 
   const ungrouped = scripts.filter((s) => !s.group);
