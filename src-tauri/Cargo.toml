@@ -22,6 +22,9 @@ memmap2 = "0.9"
 zeroize = { version = "1", features = ["derive"] }
 rfd = { version = "0.15", default-features = false, features = ["tokio"] }
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [features]
 default = []
 

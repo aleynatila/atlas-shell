@@ -4,6 +4,7 @@
 )]
 
 mod cred_store;
+mod output_flow;
 mod remote_file;
 mod sftp_pool;
 mod ssh_diag;
@@ -52,6 +53,8 @@ impl ssh2::KeyboardInteractivePrompt for PasswordKbdAuth {
 enum InputMessage {
     Data(Vec<u8>),
     Resize(u32, u32),
+    /// The UI has processed output up to this running total.
+    Ack(u64),
     Close,
 }
 
@@ -59,6 +62,9 @@ enum InputMessage {
 struct SshOutput {
     session: String,
     output: String,
+    /// Bytes of shell output emitted so far, this event included (see output_flow).
+    /// 0 on status messages, which are not counted.
+    total: u64,
 }
 
 /// Widen key-exchange/host-key negotiation beyond libssh2's defaults so we can still
@@ -158,8 +164,8 @@ fn at_shell_prompt(tail: &str) -> bool {
 }
 
 #[tauri::command]
-fn start_ssh_session(
-    app_handle: tauri::AppHandle,
+fn start_ssh_session<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
     host: String,
     port: u16,
     user: String,
@@ -182,7 +188,7 @@ fn start_ssh_session(
         let pass = Zeroizing::new(pass);
         let event_name = format!("ssh-output-{}", session_id_clone);
         let emit_err = |msg: String| {
-            let _ = app.emit(&event_name, SshOutput { session: session_id_clone.clone(), output: msg });
+            let _ = app.emit(&event_name, SshOutput { session: session_id_clone.clone(), output: msg, total: 0 });
         };
         let addr_str = format!("{}:{}", host, port);
         // Try parsing directly as IP:port first (avoids DNS for IP addresses)
@@ -296,12 +302,15 @@ fn start_ssh_session(
                                     // stays snappy; ramps up when truly idle so the loop sleeps in
                                     // the kernel instead of busy-polling at 200 Hz.
                                     let mut idle_ticks: u32 = 0;
+                                    let mut flow = output_flow::OutputFlow::default();
                                     loop {
                                         // Coalesce up to 16 consecutive reads into one IPC event to halve
                                         // frontend message overhead vs the previous 8-read limit.
                                         combined.clear();
                                         let mut got_data = false;
-                                        for _ in 0..16 {
+                                        // While the UI is behind, leave the data in the SSH window.
+                                        let reads = if flow.paused() { 0 } else { 16 };
+                                        for _ in 0..reads {
                                             match channel.read(&mut buf) {
                                                 Ok(n) if n > 0 => {
                                                     got_data = true;
@@ -354,9 +363,11 @@ fn start_ssh_session(
                                         if !combined.is_empty() {
                                             // take() moves the buffer into the event without copying;
                                             // combined is replaced with an empty String (no alloc here).
+                                            let total = flow.on_sent(combined.len());
                                             let _ = app.emit(&event_name, SshOutput {
                                                 session: session_id_clone.clone(),
                                                 output: std::mem::take(&mut combined),
+                                                total,
                                             });
                                         }
 
@@ -365,6 +376,7 @@ fn start_ssh_session(
                                         // pasted text is flushed atomically rather than chunk-per-tick.
                                         let mut should_close = false;
                                         let mut got_input = false;
+                                        let mut resumed = false;
                                         sess.set_blocking(true);
                                         loop {
                                             let next = match woken_by.take() {
@@ -388,6 +400,7 @@ fn start_ssh_session(
                                                     got_input = true;
                                                     let _ = channel.request_pty_size(c, r, None, None);
                                                 }
+                                                Ok(InputMessage::Ack(total)) => resumed |= flow.on_ack(total),
                                                 Ok(InputMessage::Close) | Err(mpsc::TryRecvError::Disconnected) => {
                                                     should_close = true;
                                                     break;
@@ -409,7 +422,7 @@ fn start_ssh_session(
                                                 // than risk typing it into something else.
                                                 hook_state = 2;
                                                 hook_tail = String::new();
-                                            } else if !line_dirty && quiet && !alt_screen && at_shell_prompt(&hook_tail) {
+                                            } else if !flow.paused() && !line_dirty && quiet && !alt_screen && at_shell_prompt(&hook_tail) {
                                                 // Leading space keeps it out of history; shells other
                                                 // than bash/zsh just ignore it.
                                                 let _ = channel.write_all(
@@ -449,7 +462,7 @@ fn start_ssh_session(
                                         // Active or recently-active session stays at low latency;
                                         // truly idle session sleeps in the kernel for longer
                                         // intervals so per-session idle CPU drops well under 0.2%.
-                                        if got_data || got_input {
+                                        if got_data || got_input || resumed {
                                             idle_ticks = 0;
                                             // No sleep — burst-process while data is flowing.
                                         } else {
@@ -486,7 +499,7 @@ fn start_ssh_session(
         }
 
         if let Ok(mut map) = SESS_TX.lock() { map.remove(&session_id_clone); }
-        let _ = app.emit(&event_name, SshOutput { session: session_id_clone.clone(), output: "[disconnected]".into() });
+        let _ = app.emit(&event_name, SshOutput { session: session_id_clone.clone(), output: "[disconnected]".into(), total: 0 });
     });
 
     Ok(session_id)
@@ -497,6 +510,16 @@ fn send_ssh_input(session_id: String, input: String) -> Result<(), String> {
     let tx = SESS_TX.lock().map_err(|_| "lock poisoned".to_string())?.get(&session_id).cloned();
     match tx {
         Some(tx) => tx.send(InputMessage::Data(input.into_bytes())).map_err(|e| e.to_string()),
+        None => Err("session not found".into()),
+    }
+}
+
+/// The UI has processed a session's output up to `total` (see output_flow).
+#[tauri::command]
+fn ack_ssh_output(session_id: String, total: u64) -> Result<(), String> {
+    let tx = SESS_TX.lock().map_err(|_| "lock poisoned".to_string())?.get(&session_id).cloned();
+    match tx {
+        Some(tx) => tx.send(InputMessage::Ack(total)).map_err(|e| e.to_string()),
         None => Err("session not found".into()),
     }
 }
@@ -1326,6 +1349,7 @@ fn main() {
     .invoke_handler(tauri::generate_handler![
         start_ssh_session,
         send_ssh_input,
+        ack_ssh_output,
         stop_ssh_session,
         resize_pty,
         upload_file_scp,
