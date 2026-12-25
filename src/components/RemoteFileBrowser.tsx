@@ -8,7 +8,15 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import { List, type RowComponentProps } from "react-window";
 import {
   filterEntries,
   formatBytes,
@@ -48,6 +56,102 @@ interface RemoteFileBrowserProps {
   ) => Promise<T | undefined>;
   onClose: () => void;
   onStartDownload: (transferId: string, name: string) => void;
+}
+
+/** Every row is exactly this tall: the list only renders the rows on screen. */
+const ROW_HEIGHT = 28;
+
+function ParentRow({
+  style,
+  onOpen,
+}: {
+  style?: CSSProperties;
+  onOpen: () => void;
+}) {
+  return (
+    <button
+      style={{ height: ROW_HEIGHT, ...style }}
+      onClick={onOpen}
+      className="w-full flex items-center gap-2 px-2 text-xs text-hx-muted hover:bg-hx-border/30 transition-colors text-left"
+    >
+      <ArrowUp size={13} />
+      <span className="font-mono">..</span>
+    </button>
+  );
+}
+
+interface FileRowProps {
+  entries: RemoteEntry[];
+  /** Row 0 is "..", so entries start at row 1. */
+  hasParent: boolean;
+  selected: Set<string>;
+  onToggle: (name: string) => void;
+  onOpenParent: () => void;
+  onOpenFolder: (name: string) => void;
+  onEditFile: (name: string) => void;
+}
+
+function FileRow({
+  index,
+  style,
+  ariaAttributes,
+  entries,
+  hasParent,
+  selected,
+  onToggle,
+  onOpenParent,
+  onOpenFolder,
+  onEditFile,
+}: RowComponentProps<FileRowProps>) {
+  if (hasParent && index === 0)
+    return <ParentRow style={style} onOpen={onOpenParent} />;
+  const entry = entries[hasParent ? index - 1 : index];
+  if (!entry) return null;
+  return (
+    <div
+      {...ariaAttributes}
+      style={style}
+      className="w-full flex items-center gap-2 px-2 text-xs hover:bg-hx-border/30 transition-colors"
+    >
+      <input
+        type="checkbox"
+        checked={selected.has(entry.name)}
+        onChange={() => onToggle(entry.name)}
+        title={
+          entry.is_dir ? "Select folder to download" : "Select file to download"
+        }
+        className="shrink-0"
+      />
+      <button
+        onClick={() => entry.is_dir && onOpenFolder(entry.name)}
+        onDoubleClick={() => !entry.is_dir && onEditFile(entry.name)}
+        title={entry.is_dir ? undefined : "Double-click to view / edit"}
+        className={`flex items-center gap-2 flex-1 min-w-0 text-left ${
+          entry.is_dir
+            ? "text-hx-text hover:text-hx-neon cursor-pointer"
+            : "text-hx-text cursor-default"
+        }`}
+      >
+        {entry.is_dir ? (
+          <Folder size={13} className="text-hx-neon shrink-0" />
+        ) : (
+          <File size={13} className="text-hx-dim shrink-0" />
+        )}
+        <span className="font-mono truncate">
+          {entry.name}
+          {entry.is_symlink ? " →" : ""}
+        </span>
+      </button>
+      {!entry.is_dir && (
+        <span className="text-[10px] text-hx-dim font-mono shrink-0">
+          {formatBytes(entry.size)}
+        </span>
+      )}
+      <span className="text-[10px] text-hx-dim font-mono shrink-0 w-32 text-right hidden sm:inline">
+        {formatDate(entry.mtime)}
+      </span>
+    </div>
+  );
 }
 
 export const RemoteFileBrowser = memo(function RemoteFileBrowser({
@@ -171,10 +275,17 @@ export const RemoteFileBrowser = memo(function RemoteFileBrowser({
     });
   }
 
-  const visibleEntries = filterEntries(entries, query, foldersOnly);
-  const allSelected =
-    visibleEntries.length > 0 &&
-    visibleEntries.every((e) => selected.has(e.name));
+  const visibleEntries = useMemo(
+    () => filterEntries(entries, query, foldersOnly),
+    [entries, query, foldersOnly],
+  );
+  const allSelected = useMemo(
+    () =>
+      visibleEntries.length > 0 &&
+      visibleEntries.every((e) => selected.has(e.name)),
+    [visibleEntries, selected],
+  );
+  const hasParent = !!path && path !== "/";
 
   function toggleSelectAll() {
     setSelected(
@@ -299,82 +410,42 @@ export const RemoteFileBrowser = memo(function RemoteFileBrowser({
         </div>
 
         {/* Listing */}
-        <div className="flex-1 overflow-y-auto border border-hx-border rounded min-h-0">
+        <div className="flex-1 overflow-hidden border border-hx-border rounded min-h-0">
           {loading ? (
             <div className="flex items-center justify-center h-32 text-hx-dim">
               <Loader2 size={16} className="animate-spin" />
             </div>
           ) : error ? (
-            <div className="p-3 text-xs text-hx-danger font-mono">
+            <div className="p-3 h-full overflow-y-auto text-xs text-hx-danger font-mono">
               {error}
             </div>
-          ) : (
+          ) : visibleEntries.length === 0 ? (
             <>
-              {path && path !== "/" && (
-                <button
-                  onClick={() => navigate(parentOf(path))}
-                  className="w-full flex items-center gap-2 px-2 py-1.5 text-xs text-hx-muted hover:bg-hx-border/30 transition-colors text-left"
-                >
-                  <ArrowUp size={13} />
-                  <span className="font-mono">..</span>
-                </button>
+              {hasParent && (
+                <ParentRow onOpen={() => path && navigate(parentOf(path))} />
               )}
-              {visibleEntries.length === 0 && (
-                <div className="p-3 text-xs text-hx-dim text-center">
-                  {entries.length === 0 ? "Empty directory" : "No matches"}
-                </div>
-              )}
-              {visibleEntries.map((entry) => (
-                <div
-                  key={entry.name}
-                  className="w-full flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-hx-border/30 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selected.has(entry.name)}
-                    onChange={() => toggleSelect(entry.name)}
-                    title={entry.is_dir ? "Select folder to download" : "Select file to download"}
-                    className="shrink-0"
-                  />
-                  <button
-                    onClick={() =>
-                      entry.is_dir &&
-                      path &&
-                      navigate(joinRemote(path, entry.name))
-                    }
-                    onDoubleClick={() =>
-                      !entry.is_dir &&
-                      path &&
-                      setEditing(joinRemote(path, entry.name))
-                    }
-                    title={entry.is_dir ? undefined : "Double-click to view / edit"}
-                    className={`flex items-center gap-2 flex-1 min-w-0 text-left ${
-                      entry.is_dir
-                        ? "text-hx-text hover:text-hx-neon cursor-pointer"
-                        : "text-hx-text cursor-default"
-                    }`}
-                  >
-                    {entry.is_dir ? (
-                      <Folder size={13} className="text-hx-neon shrink-0" />
-                    ) : (
-                      <File size={13} className="text-hx-dim shrink-0" />
-                    )}
-                    <span className="font-mono truncate">
-                      {entry.name}
-                      {entry.is_symlink ? " →" : ""}
-                    </span>
-                  </button>
-                  {!entry.is_dir && (
-                    <span className="text-[10px] text-hx-dim font-mono shrink-0">
-                      {formatBytes(entry.size)}
-                    </span>
-                  )}
-                  <span className="text-[10px] text-hx-dim font-mono shrink-0 w-32 text-right hidden sm:inline">
-                    {formatDate(entry.mtime)}
-                  </span>
-                </div>
-              ))}
+              <div className="p-3 text-xs text-hx-dim text-center">
+                {entries.length === 0 ? "Empty directory" : "No matches"}
+              </div>
             </>
+          ) : (
+            <List
+              // New folder: start at the top. A refresh keeps the scroll position.
+              key={path}
+              className="h-full"
+              rowComponent={FileRow}
+              rowCount={visibleEntries.length + (hasParent ? 1 : 0)}
+              rowHeight={ROW_HEIGHT}
+              rowProps={{
+                entries: visibleEntries,
+                hasParent,
+                selected,
+                onToggle: toggleSelect,
+                onOpenParent: () => path && navigate(parentOf(path)),
+                onOpenFolder: (name) => path && navigate(joinRemote(path, name)),
+                onEditFile: (name) => path && setEditing(joinRemote(path, name)),
+              }}
+            />
           )}
         </div>
 
