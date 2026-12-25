@@ -56,6 +56,9 @@ const RemoteFileBrowser = lazy(() =>
   import("./RemoteFileBrowser").then((m) => ({ default: m.RemoteFileBrowser })),
 );
 
+// Bytes of output between acks. Must stay below LOW_WATER in output_flow.rs.
+const ACK_STEP = 128 * 1024;
+
 export const TerminalPane = memo(function TerminalPane({
   pane,
   password,
@@ -1023,6 +1026,17 @@ export const TerminalPane = memo(function TerminalPane({
           reconnectCountRef.current = 0; // reset on successful connect
           diagRanRef.current = false;
           onConnected(pane.tabId, sshId);
+          // Tell the backend how much output xterm has processed, so it stops
+          // reading from SSH when the terminal can't keep up. Reported in steps:
+          // normal interactive use sends almost no acks.
+          let ackedTotal = 0;
+          const ackOutput = (total: number) => {
+            if (total - ackedTotal < ACK_STEP) return;
+            ackedTotal = total;
+            invokeSafe("ack_ssh_output", { sessionId: sshId, total }).catch(
+              () => {},
+            );
+          };
           listenSafe(`ssh-output-${sshId}`, (event) => {
             // Discard events from a session that is no longer current.
             // This handles the race where auth fails before the listenSafe()
@@ -1117,7 +1131,9 @@ export const TerminalPane = memo(function TerminalPane({
             // out-of-band pwd-sniffing.
             const output = stripAlternateScreenSequences(payload.output);
             if (output) {
-              term.write(output);
+              term.write(output, () => ackOutput(payload.total));
+            } else {
+              ackOutput(payload.total);
             }
           }).then((u) => {
             unlistenRef.current = u;

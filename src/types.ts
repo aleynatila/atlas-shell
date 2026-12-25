@@ -36,6 +36,8 @@ export interface GeneralSettings {
 export interface SshOutputPayload {
   session: string;
   output: string;
+  /** Bytes of shell output so far, this event included; 0 on status messages. */
+  total: number;
 }
 
 export interface SCPProgressPayload {
