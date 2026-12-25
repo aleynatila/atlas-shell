@@ -5,6 +5,7 @@
 
 mod cred_store;
 mod remote_file;
+mod sftp_pool;
 mod ssh_diag;
 
 use ssh2::{MethodType, Session};
@@ -791,7 +792,7 @@ struct RemoteListing {
 
 /// List a remote directory over SFTP. Listing has no SCP equivalent (the SCP
 /// protocol has no directory-enumeration command), so this opens the SFTP
-/// subsystem on a fresh connection; the actual file transfer in
+/// subsystem on a connection kept by `sftp_pool`; the actual file transfer in
 /// `download_file_scp` below still goes over plain SCP.
 #[tauri::command(async)]
 fn list_remote_dir(
@@ -802,34 +803,21 @@ fn list_remote_dir(
     key_path: Option<String>,
     path: Option<String>,
 ) -> Result<RemoteListing, String> {
-    let addr: SocketAddr = format!("{}:{}", host, port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("Could not resolve host")?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| e.to_string())?;
-
-    let mut sess = Session::new().map_err(|e| e.to_string())?;
-    sess.set_timeout(8_000);
-    sess.set_tcp_stream(tcp);
-    widen_algo_prefs(&sess);
-    sess.handshake().map_err(|e| e.to_string())?;
     let pass = Zeroizing::new(pass);
-    ssh_authenticate(&mut sess, &user, &*pass, key_path.as_deref())?;
+    let path = path.filter(|p| !p.is_empty());
 
-    let sftp = sess.sftp().map_err(|e| format!("SFTP init failed: {}", e))?;
-
-    let target = match path.filter(|p| !p.is_empty()) {
-        Some(p) => p,
-        None => sftp
-            .realpath(Path::new("."))
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| ".".to_string()),
-    };
-
-    let raw = sftp
-        .readdir(Path::new(&target))
-        .map_err(|e| format!("listing failed: {}", e))?;
+    let (target, raw) = sftp_pool::with_sftp(&host, port, &user, &pass, key_path.as_deref(), |sftp| {
+        let target = match &path {
+            Some(p) => p.clone(),
+            None => sftp
+                .realpath(Path::new("."))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| ".".to_string()),
+        };
+        let raw = sftp.readdir(Path::new(&target))?;
+        Ok((target, raw))
+    })
+    .map_err(|e| format!("listing failed: {}", e))?;
 
     let mut entries: Vec<RemoteEntry> = raw
         .into_iter()
