@@ -11,6 +11,11 @@ const PROTOCOL_STYLES: Record<
     title: "Direct transfer (SCP)",
     className: "text-hx-neon border-hx-neon/40",
   },
+  queued: {
+    label: "queued",
+    title: "Waiting for other transfers to this server",
+    className: "text-hx-dim border-hx-border",
+  },
 };
 
 function ProtocolBadge({ protocol }: { protocol: string }) {
@@ -256,9 +261,11 @@ export const SCPToast = memo(function SCPToast({
                           />
                         </div>
                         <span className="text-[10px] text-hx-neon font-mono shrink-0 w-16 text-right">
-                          {t.progress === 0
-                            ? "Connecting..."
-                            : `${t.progress}%`}
+                          {t.progress > 0
+                            ? `${t.progress}%`
+                            : t.protocol === "queued"
+                              ? "Waiting…"
+                              : "Connecting..."}
                         </span>
                       </div>
                     )}

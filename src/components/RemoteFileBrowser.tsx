@@ -297,11 +297,13 @@ export const RemoteFileBrowser = memo(function RemoteFileBrowser({
     if (!path || selected.size === 0) return;
     const localDir = await invokeSafe<string | null>("pick_download_folder");
     if (!localDir) return;
+    const folders = new Set(
+      entries.filter((e) => e.is_dir).map((e) => e.name),
+    );
     for (const name of selected) {
-      const entry = entries.find((e) => e.name === name);
       const id = crypto.randomUUID();
       onStartDownload(id, name);
-      if (entry?.is_dir) {
+      if (folders.has(name)) {
         invokeSafe("download_folder_scp", {
           transferId: id,
           ...connArgs(),

@@ -8,6 +8,7 @@ mod output_flow;
 mod remote_file;
 mod sftp_pool;
 mod ssh_diag;
+mod transfer_queue;
 
 use ssh2::{MethodType, Session};
 use std::{
@@ -572,7 +573,7 @@ fn upload_file_scp(
     if Path::new(&local_path).is_dir() {
         return Err("Folders can't be uploaded yet - drop individual files".into());
     }
-    // Emit immediately so the UI registers the transfer before the thread even starts
+    // Emit immediately so the UI registers the transfer before it gets its turn
     let _ = app_handle.emit("SCP-progress", SCPProgress {
         id: transfer_id.clone(),
         bytes_sent: 0,
@@ -580,11 +581,12 @@ fn upload_file_scp(
         done: false,
         error: None,
         remote_path: None,
-        protocol: "scp".to_string(),
+        protocol: "queued".to_string(),
         direction: "upload".to_string(),
         local_path: None,
     });
-    thread::spawn(move || {
+    transfer_queue::enqueue(format!("{}:{}", host, port), move || {
+        emit_transfer_started(&app_handle, &transfer_id, "upload");
         let pass = Zeroizing::new(pass);
         let result = do_scp_upload(
             &app_handle, &transfer_id, &host, port, &user, &*pass,
@@ -605,6 +607,25 @@ fn upload_file_scp(
         }
     });
     Ok(())
+}
+
+/// How long one step of a transfer may go without an answer from the server. Without
+/// a limit, a dead connection would keep its slot in transfer_queue forever.
+const TRANSFER_TIMEOUT_MS: u32 = 60_000;
+
+/// A queued transfer got its turn: the UI goes from "Waiting" to "Connecting".
+fn emit_transfer_started(app: &tauri::AppHandle, id: &str, direction: &str) {
+    let _ = app.emit("SCP-progress", SCPProgress {
+        id: id.to_string(),
+        bytes_sent: 0,
+        total: 0,
+        done: false,
+        error: None,
+        remote_path: None,
+        protocol: "scp".to_string(),
+        direction: direction.to_string(),
+        local_path: None,
+    });
 }
 
 /// Opens a TCP socket tuned for bulk file transfer: 4 MB send buffer keeps the
@@ -686,6 +707,7 @@ fn do_scp_upload(
     let tcp = tuned_tcp_connect(host, port)?;
 
     let mut sess = Session::new().map_err(|e| e.to_string())?;
+    sess.set_timeout(TRANSFER_TIMEOUT_MS);
     sess.set_tcp_stream(tcp);
     widen_algo_prefs(&sess);
     sess.handshake().map_err(|e| e.to_string())?;
@@ -893,11 +915,12 @@ fn download_file_scp(
         done: false,
         error: None,
         remote_path: Some(remote_path.clone()),
-        protocol: "scp".to_string(),
+        protocol: "queued".to_string(),
         direction: "download".to_string(),
         local_path: None,
     });
-    thread::spawn(move || {
+    transfer_queue::enqueue(format!("{}:{}", host, port), move || {
+        emit_transfer_started(&app_handle, &transfer_id, "download");
         let pass = Zeroizing::new(pass);
         let result = do_scp_download(
             &app_handle, &transfer_id, &host, port, &user, &*pass,
@@ -936,6 +959,7 @@ fn do_scp_download(
     let tcp = tuned_tcp_connect(host, port)?;
 
     let mut sess = Session::new().map_err(|e| e.to_string())?;
+    sess.set_timeout(TRANSFER_TIMEOUT_MS);
     sess.set_tcp_stream(tcp);
     widen_algo_prefs(&sess);
     sess.handshake().map_err(|e| e.to_string())?;
@@ -1044,11 +1068,12 @@ fn download_folder_scp(
         done: false,
         error: None,
         remote_path: Some(remote_path.clone()),
-        protocol: "scp".to_string(),
+        protocol: "queued".to_string(),
         direction: "download".to_string(),
         local_path: None,
     });
-    thread::spawn(move || {
+    transfer_queue::enqueue(format!("{}:{}", host, port), move || {
+        emit_transfer_started(&app_handle, &transfer_id, "download");
         let pass = Zeroizing::new(pass);
         let result = do_scp_download_folder(
             &app_handle, &transfer_id, &host, port, &user, &*pass,
@@ -1134,6 +1159,7 @@ fn do_scp_download_folder(
 ) -> Result<(), String> {
     let tcp = tuned_tcp_connect(host, port)?;
     let mut sess = Session::new().map_err(|e| e.to_string())?;
+    sess.set_timeout(TRANSFER_TIMEOUT_MS);
     sess.set_tcp_stream(tcp);
     widen_algo_prefs(&sess);
     sess.handshake().map_err(|e| e.to_string())?;
